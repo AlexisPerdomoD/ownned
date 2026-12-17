@@ -11,7 +11,7 @@ Ownned is a self-hosted file management application for personal use and small-g
 ## Current capabilities
 
 - Hierarchical folders and files, with metadata stored in PostgreSQL.
-- File upload with contents stored on the server's filesystem. Download and individual deletion routes are registered, but their document/node storage-key mapping still needs correction for end-to-end reliability.
+- File upload with contents stored on the server's filesystem. Downloads and individual deletion resolve the document's node so the stored object is read or removed with the right key.
 - Folder uploads are sent as a single batch request through `POST /nodes/{nodeID}/batch`; loose files keep individual upload.
 - Backend comment operations on nodes; frontend route/body parity is still incomplete.
 - Groups with read-only, write, and owner access levels for sharing nodes.
