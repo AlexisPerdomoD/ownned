@@ -142,7 +142,7 @@ Set a unique `SESSION_SECRET` in `.env` before using the application outside loc
 | Command                                   | Description                                          |
 | ----------------------------------------- | ---------------------------------------------------- |
 | `make db-local-up` / `make db-local-down` | Start or stop the local PostgreSQL container         |
-| `make test-local`                         | Start the test PostgreSQL (tmpfs), apply migrations, run tests, and stop |
+| `make test-local`                         | Build the web client, start the test PostgreSQL (tmpfs), apply migrations, run tests, and stop |
 | `make migrate-up` / `make migrate-down`   | Apply or roll back migrations with the `migrate` CLI |
 | `make migrate-up-cli` / `make migrate-down-cli` | Apply or roll back migrations with the built-in CLI (`owned-cli migrate ...`) |
 | `make build-web`                          | Build the web client and copy it to `web/dist`       |

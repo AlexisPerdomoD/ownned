@@ -26,9 +26,10 @@ make start-http
 ```
 
 - Local PostgreSQL runs on port 5501; the test database runs on 5502.
-- `make test-local` starts the test database, applies migrations, runs `go test ./...`, and stops it.
-- `make build-web` builds the client and copies it to `web/dist`; `web/web.go` embeds `web/app/dist`, so build the client before running `go test ./...` or the server on a clean checkout.
+- `make test-local` builds the web client, starts the test database, applies migrations with the built-in CLI, runs `go test ./...`, and stops it. Copy `.env.example` to `.env` first.
+- `make build-web` builds the client and copies it to `web/dist`; `web/web.go` embeds `web/app/dist`, so build the client before running `go test ./...` directly or the server on a clean checkout.
 - Do not edit generated `web/dist` or `web/app/dist`.
+- CI (`.github/workflows/ci.yml`) runs `make test-local` for the backend and the frontend tests, build, and lint on every pull request and push to `main`.
 - `.env` is local and must never be committed.
 
 ## Tests
