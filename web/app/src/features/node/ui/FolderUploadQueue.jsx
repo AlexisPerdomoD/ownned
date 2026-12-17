@@ -13,7 +13,7 @@ import { Button } from '@/shared/ui'
  * @param {() => void} props.onRetry
  * @param {() => void} props.onClear
  * @param {() => number} props.miliseconds
- * @param {()=> {status :'idle' | 'planning' | 'creating folders' | 'uploading files' | 'stopped'; miliseconds:number }} props.currentStep
+ * @param {()=> {status :'idle' | 'planning' | 'uploading files' | 'stopped'; miliseconds:number }} props.currentStep
  */
 export function FolderUploadQueue(props) {
     const progress = () => props.progress()
@@ -36,12 +36,8 @@ export function FolderUploadQueue(props) {
             case 'planning':
                 msg = 'Starting planning state for Folder updload.'
                 break
-            case 'creating folders':
-                msg = 'Starting folders tree creations.'
-
-                break
             case 'uploading files':
-                msg = 'Starting file uploading process.'
+                msg = 'Uploading folder as one batch.'
                 break
 
             case 'stopped':
