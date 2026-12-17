@@ -12,6 +12,7 @@
 
 - Send requests through `src/shared/api/client.js` (`reqJSON`, `reqForm`, `reqBlob`, or `reqNoContent`). Do not add direct `fetch` calls in pages, features, or entities.
 - Keep endpoint paths, methods, query/body fields, pagination metadata, and response fallbacks aligned with the executable backend contract. Do not infer missing fields or permissions from a parent object.
+- Folder uploads build one manifest in `useUploadFolder` and send a single multipart request through `apiUploadNodeTree` (`POST /api/v1/nodes/{nodeID}/batch`), with upload progress from `reqFormWithProgress`; loose files keep `apiCreateDoc` (`POST /api/v1/nodes/docs`).
 - Every async user flow must represent loading, empty/success, and failure states. Preserve editable input on failure; use `ErrView` for page-level load failures and `toast` for action results. Convert errors with `getErrorMessage` or preserve the typed `ApiError`; never turn a failed request into an indistinguishable empty success.
 - Disable duplicate submissions while a mutation is running, and refresh the affected resource after a successful mutation. Treat backend `403` as an expected authorization result with actionable wording.
 

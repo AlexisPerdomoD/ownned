@@ -12,6 +12,7 @@ Ownned is a self-hosted file management application for personal use and small-g
 
 - Hierarchical folders and files, with metadata stored in PostgreSQL.
 - File upload with contents stored on the server's filesystem. Download and individual deletion routes are registered, but their document/node storage-key mapping still needs correction for end-to-end reliability.
+- Folder uploads are sent as a single batch request through `POST /nodes/{nodeID}/batch`; loose files keep individual upload.
 - Backend comment operations on nodes; frontend route/body parity is still incomplete.
 - Groups with read-only, write, and owner access levels for sharing nodes.
 - Session authentication using JWT cookies, Argon2 password hashing, and super, normal, and limited user roles.
@@ -94,6 +95,7 @@ The handler registrations, request validation/use cases, and response views are 
 | `PATCH`  | `/nodes/comments/{nodeCommentID}` | Update a comment                   |
 | `DELETE` | `/nodes/comments/{nodeCommentID}` | Delete a comment                   |
 | `GET`    | `/nodes/paginate`                 | Paginate nodes                     |
+| `POST`   | `/nodes/{nodeID}/batch`           | Upload a folder tree and its files |
 | `POST`   | `/nodes/docs`                     | Upload a document                  |
 | `GET`    | `/nodes/docs/{docID}/download`    | Download a document                |
 | `DELETE` | `/nodes/docs/{docID}`             | Delete a document                  |
