@@ -39,26 +39,28 @@ db-local-console:
 # TEST DB COMMANDS
 ################################################################################
 
-test-local-up-db: check-migrate
+test-local-up-db:
 	$(DOCKER_COMPOSE) -f $(TEST_DB_COMPOSE_FILE) up -d --wait
 	@sleep 1
 	@echo "test database ready"
 
-test-local-down-db: check-migrate
+test-local-down-db:
 	$(DOCKER_COMPOSE) -f $(TEST_DB_COMPOSE_FILE) down
 
 test-migrate-up: test-local-up-db
-	@migrate -path $(PG_MIGRATION_DIR) -database $(TEST_PG_DB_URL) up
+	@PG_HOST=$(TEST_PG_HOST) PG_PORT=$(TEST_PG_PORT) PG_USER=$(TEST_PG_USER) \
+	PG_PASSWORD=$(TEST_PG_PASSWORD) PG_DB=$(TEST_PG_DB) PG_SSL=$(TEST_PG_SSL) \
+	SESSION_SECRET=$(or $(SESSION_SECRET),test-session-secret) \
+	go run ./cmd/cli migrate up
 
-test-migrate-down: test-local-up-db
+test-migrate-down: check-migrate test-local-up-db
 	@migrate -path $(PG_MIGRATION_DIR) -database $(TEST_PG_DB_URL) down
 
-test-local: test-migrate-up
-	@clear
+test-local: build-web test-migrate-up
 	@echo "running tests"
-	go test ./... -v | sed '/^?/d'
-	# @go test -v ./... | grep --color=always -v "^?"
-	$(DOCKER_COMPOSE) -f $(TEST_DB_COMPOSE_FILE) down
+	@go test ./... -count=1; status=$$?; \
+	$(DOCKER_COMPOSE) -f $(TEST_DB_COMPOSE_FILE) down; \
+	exit $$status
 
 test-web-app:
 	@pnpm run --dir=web/app test 
@@ -85,10 +87,10 @@ migrate-down: check-migrate
 	migrate -path $(PG_MIGRATION_DIR) -database "$(PG_DB_URL)" down
 
 build-web:
-	@cd web/app && pnpm i && pnpm build
+	@cd web/app && pnpm install --frozen-lockfile && pnpm build
 	@rm -rf web/dist
 	@cp -r web/app/dist web/dist
-	@echo "Web properly build!"
+	@echo "Web properly built!"
 
 build-http: build-web
 	@mkdir -p $(dir $(HTTP_SERVER_BINARY))
