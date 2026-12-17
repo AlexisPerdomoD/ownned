@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: web/app/pnpm-lock.yaml
+      - name: Prepare local environment
+        run: cp .env.example .env
+      - name: Run backend tests against the test database
+        run: make test-local
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: web/app/pnpm-lock.yaml
+      - name: Install web dependencies
+        run: pnpm --dir=web/app install --frozen-lockfile
+      - name: Run unit tests
+        run: pnpm --dir=web/app test
+      - name: Build web client
+        run: pnpm --dir=web/app build
+      - name: Lint web client
+        run: pnpm --dir=web/app exec eslint src
