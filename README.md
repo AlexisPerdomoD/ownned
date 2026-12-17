@@ -94,6 +94,7 @@ The handler registrations, request validation/use cases, and response views are 
 | `PATCH`  | `/nodes/comments/{nodeCommentID}` | Update a comment                   |
 | `DELETE` | `/nodes/comments/{nodeCommentID}` | Delete a comment                   |
 | `GET`    | `/nodes/paginate`                 | Paginate nodes                     |
+| `POST`   | `/nodes/{nodeID}/batch`           | Upload a folder tree and its files |
 | `POST`   | `/nodes/docs`                     | Upload a document                  |
 | `GET`    | `/nodes/docs/{docID}/download`    | Download a document                |
 | `DELETE` | `/nodes/docs/{docID}`             | Delete a document                  |

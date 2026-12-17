@@ -24,15 +24,15 @@ function apiURL(path) {
 }
 
 /**
- * Parses a failed API response and throws the matching ApiError.
+ * Throws the matching ApiError for a failed response status and parsed body.
  * The backend error shape is `{ detail: { reason, ... } | string } | { message }`
  * along with `detail` field issues for 400/422 responses.
- * @param {Response} res
+ * @param {number} status
+ * @param {any} body
  * @param {string} [fallback] - message to use when the body can not be parsed
- * @returns {Promise<never>}
+ * @returns {never}
  */
-async function throwForApiError(res, fallback = 'Request failed.') {
-    const body = await res.json().catch(() => null)
+function throwForApiErrorBody(status, body, fallback = 'Request failed.') {
     const msg = body?.detail?.reason || body?.message || fallback
     /** @type {Record<string, string> | null} */
     const detail =
@@ -42,7 +42,7 @@ async function throwForApiError(res, fallback = 'Request failed.') {
         globalThis.console.dir(detail)
     }
 
-    switch (res.status) {
+    switch (status) {
         case 400:
             throw new ApiBadRequestError(msg, detail)
         case 401:
@@ -70,6 +70,17 @@ async function throwForApiError(res, fallback = 'Request failed.') {
         default:
             throw new ApiUnknownError(msg, detail)
     }
+}
+
+/**
+ * Parses a failed API response and throws the matching ApiError.
+ * @param {Response} res
+ * @param {string} [fallback] - message to use when the body can not be parsed
+ * @returns {Promise<never>}
+ */
+async function throwForApiError(res, fallback = 'Request failed.') {
+    const body = await res.json().catch(() => null)
+    return throwForApiErrorBody(res.status, body, fallback)
 }
 
 /**
@@ -136,6 +147,71 @@ export async function reqForm(path, form = new FormData(), opts = {}) {
     if (!r.ok) await throwForApiError(r)
 
     return await r.json()
+}
+
+/**
+ * Sends a multipart form while reporting upload progress from the browser.
+ * Uses XMLHttpRequest because fetch has no standard upload progress event.
+ * @param {string} path relative API path
+ * @param {FormData} form
+ * @param {{ signal?: AbortSignal, onProgress?: (progress: { loaded: number, total: number }) => void }} [opts]
+ * @returns {Promise<any>} parsed json response
+ */
+export function reqFormWithProgress(path, form = new FormData(), opts = {}) {
+    const { signal, onProgress } = opts
+
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'))
+            return
+        }
+
+        const xhr = new XMLHttpRequest()
+        xhr.open('POST', apiURL(path).toString())
+        xhr.withCredentials = APP_MODE === 'local'
+
+        const abort = () => xhr.abort()
+        signal?.addEventListener('abort', abort, { once: true })
+
+        const cleanup = () => signal?.removeEventListener('abort', abort)
+
+        xhr.upload.onprogress = event => {
+            onProgress?.({ loaded: event.loaded, total: event.total })
+        }
+
+        xhr.onload = () => {
+            cleanup()
+            let body = null
+            try {
+                body = xhr.responseText ? JSON.parse(xhr.responseText) : null
+            } catch {
+                // Non-JSON responses keep the generic error message.
+            }
+
+            if (xhr.status >= 200 && xhr.status < 300) {
+                resolve(body)
+                return
+            }
+
+            try {
+                throwForApiErrorBody(xhr.status, body)
+            } catch (error) {
+                reject(error)
+            }
+        }
+
+        xhr.onerror = () => {
+            cleanup()
+            reject(new ApiUnknownError('Request failed.'))
+        }
+
+        xhr.onabort = () => {
+            cleanup()
+            reject(new DOMException('Aborted', 'AbortError'))
+        }
+
+        xhr.send(form)
+    })
 }
 
 /**

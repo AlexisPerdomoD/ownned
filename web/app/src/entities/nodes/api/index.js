@@ -1,3 +1,4 @@
+export * from './batchUpload'
 export * from './createNode'
 export * from './getNode'
 export * from './getRoot'

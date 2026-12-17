@@ -2,59 +2,43 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { planFolderUpload, useUploadFolder } from './useUploadFolder'
 
-const {
-    apiCreateDoc,
-    apiCreateFolder,
-    buildCreateDocDTO,
-    buildCreateFolderDTO
-} = vi.hoisted(() => ({
-    apiCreateDoc: vi.fn(),
-    apiCreateFolder: vi.fn(),
-    buildCreateDocDTO: vi.fn((parent_id, description = '') => [
-        true,
-        { parent_id, description }
-    ]),
-    buildCreateFolderDTO: vi.fn((parent_id, name, description = '') => [
-        true,
-        { parent_id, name, description }
-    ])
+const { apiUploadNodeTree } = vi.hoisted(() => ({
+    apiUploadNodeTree: vi.fn()
 }))
 
 vi.mock('@/entities/nodes/api', () => ({
-    apiCreateFolder,
-    buildCreateFolderDTO
-}))
-vi.mock('@/entities/docs/api', () => ({
-    apiCreateDoc,
-    buildCreateDocDTO
+    apiUploadNodeTree
 }))
 
 const rootId = '550e8400-e29b-41d4-a716-446655440000'
-const topFolderId = '550e8400-e29b-41d4-a716-446655440001'
-const nestedFolderId = '550e8400-e29b-41d4-a716-446655440002'
 
 const abortError = () => new DOMException('Aborted', 'AbortError')
 
+const makeFile = (content, name, relativePath) => {
+    const upload = new File([content], name, {
+        type: 'text/plain',
+        lastModified: 1
+    })
+    upload.webkitRelativePath = relativePath
+    return upload
+}
+
+const statusesByPath = uploader =>
+    Object.fromEntries(
+        uploader.items().map(item => [item.relativePath, item.status])
+    )
+
 describe('useUploadFolder', () => {
     beforeEach(() => {
-        apiCreateDoc.mockReset()
-        apiCreateFolder.mockReset()
-        apiCreateFolder.mockImplementation(async (_dto, { signal } = {}) => {
-            if (signal?.aborted) throw abortError()
-            const id = _dto.name === 'Root' ? topFolderId : nestedFolderId
-            return { id, name: _dto.name, children: [] }
-        })
-        apiCreateDoc.mockImplementation(async (file, _dto, signal) => {
-            if (signal?.aborted) throw abortError()
-            return { title: file.name }
-        })
+        apiUploadNodeTree.mockReset()
+        apiUploadNodeTree.mockResolvedValue({ message: 'batch properly done' })
     })
 
     afterEach(() => {
         vi.restoreAllMocks()
     })
 
-    it('recreates nested folders before uploading their files', async () => {
+    it('uploads the folder tree in one batch request', async () => {
         const settled = vi.fn()
         const uploader = useUploadFolder(
             () => rootId,
@@ -62,85 +46,130 @@ describe('useUploadFolder', () => {
             settled
         )
         const files = [
-            new File(['one'], 'one.txt', {
-                type: 'text/plain',
-                lastModified: 1
-            }),
-            new File(['two'], 'two.txt', {
-                type: 'text/plain',
-                lastModified: 2
-            })
+            makeFile('one', 'one.txt', 'Root/one.txt'),
+            makeFile('two', 'two.txt', 'Root/Nested/two.txt')
         ]
-        files[0].webkitRelativePath = 'Root/one.txt'
-        files[1].webkitRelativePath = 'Root/Nested/two.txt'
 
         await expect(uploader.start(files)).resolves.toBe(true)
 
-        expect(apiCreateFolder).toHaveBeenCalledTimes(2)
-        expect(apiCreateFolder.mock.calls[0][0]).toMatchObject({
-            parent_id: rootId,
-            name: 'Root'
+        expect(apiUploadNodeTree).toHaveBeenCalledTimes(1)
+        const [parentId, entries] = apiUploadNodeTree.mock.calls[0]
+        expect(parentId).toBe(rootId)
+        expect(entries.map(entry => entry.relativePath)).toEqual([
+            'Root/one.txt',
+            'Root/Nested/two.txt'
+        ])
+        expect(entries.map(entry => entry.file.name)).toEqual([
+            'one.txt',
+            'two.txt'
+        ])
+        expect(statusesByPath(uploader)).toEqual({
+            Root: 'completed',
+            'Root/Nested': 'completed',
+            'Root/one.txt': 'completed',
+            'Root/Nested/two.txt': 'completed'
         })
-        expect(apiCreateFolder.mock.calls[1][0]).toMatchObject({
-            parent_id: topFolderId,
-            name: 'Nested'
+        expect(uploader.progress()).toMatchObject({
+            total: 4,
+            completed: 4,
+            current: 4,
+            active: 0,
+            failed: 0,
+            cancelled: 0
         })
-        expect(apiCreateDoc).toHaveBeenCalledTimes(2)
-        expect(apiCreateDoc.mock.calls.map(([, dto]) => dto.parent_id)).toEqual(
-            [topFolderId, nestedFolderId]
-        )
-        expect(uploader.progress()).toMatchObject({ total: 4, completed: 4 })
         expect(uploader.failedItems()).toHaveLength(0)
         expect(uploader.error()).toBe(null)
         expect(uploader.uploading()).toBe(false)
         expect(settled).toHaveBeenCalledTimes(1)
     })
 
-    it('continues after a file fails and retries only the failed item', async () => {
+    it('reserves unique names against existing children before building the manifest', async () => {
+        const uploader = useUploadFolder(
+            () => rootId,
+            () => [{ name: 'one.txt' }]
+        )
+        const files = [
+            makeFile('one', 'one.txt', 'one.txt'),
+            makeFile('two', 'two.txt', 'Root/two.txt')
+        ]
+
+        await expect(uploader.start(files)).resolves.toBe(true)
+
+        const [, entries] = apiUploadNodeTree.mock.calls[0]
+        expect(entries.map(entry => entry.relativePath)).toEqual([
+            'one (1).txt',
+            'Root/two.txt'
+        ])
+        expect(entries[0].file.name).toBe('one (1).txt')
+        expect(entries[0].file.type).toBe('text/plain')
+
+        const renamed = uploader
+            .items()
+            .find(item => item.id === 'file:one.txt')
+        expect(renamed.relativePath).toBe('one.txt')
+        expect(renamed.uploadName).toBe('one (1).txt')
+        expect(renamed.uploadRelativePath).toBe('one (1).txt')
+    })
+
+    it('marks the whole batch failed and retries it once on failure', async () => {
         const consoleError = vi
             .spyOn(globalThis.console, 'error')
             .mockImplementation(() => {})
-
-        apiCreateDoc
+        apiUploadNodeTree
             .mockRejectedValueOnce(new Error('Temporary upload failure.'))
-            .mockResolvedValueOnce({ title: 'one.txt' })
+            .mockResolvedValueOnce({ message: 'batch properly done' })
+
         const uploader = useUploadFolder(
             () => rootId,
             () => []
         )
-        const file = new File(['one'], 'one.txt', { type: 'text/plain' })
-        file.webkitRelativePath = 'Root/one.txt'
+        const file = makeFile('one', 'one.txt', 'Root/one.txt')
 
-        await expect(uploader.start([file])).resolves.toBe(true)
+        await expect(uploader.start([file])).resolves.toBe(false)
+
         expect(consoleError).toHaveBeenCalledTimes(1)
-        expect(consoleError).toHaveBeenCalledWith(
-            expect.objectContaining({ message: 'Temporary upload failure.' })
+        expect(uploader.error()).toBe('Temporary upload failure.')
+        expect(statusesByPath(uploader)).toEqual({
+            Root: 'failed',
+            'Root/one.txt': 'failed'
+        })
+        expect(uploader.failedItems()).toHaveLength(2)
+        expect(uploader.failedItems()[0].error).toBe(
+            'Temporary upload failure.'
         )
-        expect(uploader.failedItems()).toHaveLength(1)
-        expect(uploader.failedItems()[0].relativePath).toBe('Root/one.txt')
-        expect(apiCreateFolder).toHaveBeenCalledTimes(1)
         expect(uploader.progress()).toMatchObject({
             total: 2,
-            completed: 1,
-            failed: 1
+            failed: 2,
+            completed: 0
         })
+        expect(uploader.retryItems()).toHaveLength(2)
 
         await expect(uploader.retryFailed()).resolves.toBe(true)
 
-        expect(apiCreateFolder).toHaveBeenCalledTimes(1)
-        expect(apiCreateDoc).toHaveBeenCalledTimes(2)
-        expect(apiCreateDoc.mock.calls[1][0].name).toBe('one.txt')
+        expect(apiUploadNodeTree).toHaveBeenCalledTimes(2)
+        expect(apiUploadNodeTree.mock.calls[1][1][0].relativePath).toBe(
+            'Root/one.txt'
+        )
+        expect(uploader.error()).toBe(null)
         expect(uploader.failedItems()).toHaveLength(0)
-        expect(uploader.progress()).toMatchObject({ total: 2, completed: 2 })
+        expect(uploader.progress()).toMatchObject({
+            total: 2,
+            completed: 2,
+            failed: 0
+        })
+        expect(statusesByPath(uploader)).toEqual({
+            Root: 'completed',
+            'Root/one.txt': 'completed'
+        })
     })
 
-    it('aborts active requests and leaves remaining work retryable', async () => {
+    it('aborts the batch request and leaves every item cancelled and retryable', async () => {
         let markUploadStarted
         const uploadStarted = new Promise(resolve => {
             markUploadStarted = resolve
         })
-        apiCreateDoc.mockImplementationOnce(
-            (_file, _dto, signal) =>
+        apiUploadNodeTree.mockImplementationOnce(
+            (_parentId, _entries, { signal } = {}) =>
                 new Promise((_resolve, reject) => {
                     markUploadStarted()
                     signal.addEventListener(
@@ -150,81 +179,39 @@ describe('useUploadFolder', () => {
                     )
                 })
         )
-        const uploader = useUploadFolder(
-            () => rootId,
-            () => []
-        )
-        const file = new File(['one'], 'one.txt', { type: 'text/plain' })
-        file.webkitRelativePath = 'Root/one.txt'
 
-        const started = uploader.start([file])
-        await uploadStarted
-        uploader.cancel()
-        await started
-
-        expect(uploader.cancelled()).toBe(true)
-        expect(uploader.uploading()).toBe(false)
-        expect(uploader.retryItems().map(item => item.relativePath)).toContain(
-            'Root/one.txt'
-        )
-        expect(uploader.progress()).toMatchObject({
-            total: 2,
-            completed: 1,
-            cancelled: 1
-        })
-    })
-
-    // NOTE: al cancelar, todo el plan pendiente debe terminar en 'cancelled'
-    // para que solo sobreviva el trabajo completado; ningún ítem puede quedarse
-    // en 'queued' tras el settle.
-    it('marks pending folders and files as cancelled when cancelled during folder creation', async () => {
-        let markFolderStarted
-        const folderStarted = new Promise(resolve => {
-            markFolderStarted = resolve
-        })
-        apiCreateFolder.mockImplementationOnce(
-            (_dto, { signal } = {}) =>
-                new Promise((_resolve, reject) => {
-                    markFolderStarted()
-                    signal.addEventListener(
-                        'abort',
-                        () => reject(abortError()),
-                        { once: true }
-                    )
-                })
-        )
         const uploader = useUploadFolder(
             () => rootId,
             () => []
         )
         const files = [
-            new File(['one'], 'one.txt', {
-                type: 'text/plain',
-                lastModified: 1
-            }),
-            new File(['two'], 'two.txt', {
-                type: 'text/plain',
-                lastModified: 2
-            })
+            makeFile('one', 'one.txt', 'Root/one.txt'),
+            makeFile('two', 'two.txt', 'Root/Nested/two.txt')
         ]
-        files[0].webkitRelativePath = 'Root/one.txt'
-        files[1].webkitRelativePath = 'Root/Nested/two.txt'
 
         const started = uploader.start(files)
-        await folderStarted
+        await uploadStarted
         uploader.cancel()
         await started
 
+        expect(apiUploadNodeTree).toHaveBeenCalledTimes(1)
         expect(uploader.cancelled()).toBe(true)
         expect(uploader.uploading()).toBe(false)
-        const statusesByPath = Object.fromEntries(
-            uploader.items().map(item => [item.relativePath, item.status])
-        )
-        expect(statusesByPath['Root']).toBe('cancelled')
-        expect(statusesByPath['Root/Nested']).toBe('cancelled')
-        expect(statusesByPath['Root/one.txt']).toBe('cancelled')
-        expect(statusesByPath['Root/Nested/two.txt']).toBe('cancelled')
-        expect(uploader.progress()).toMatchObject({ total: 4, cancelled: 4 })
+        expect(uploader.error()).toBe(null)
+        expect(statusesByPath(uploader)).toEqual({
+            Root: 'cancelled',
+            'Root/Nested': 'cancelled',
+            'Root/one.txt': 'cancelled',
+            'Root/Nested/two.txt': 'cancelled'
+        })
+        expect(uploader.progress()).toMatchObject({
+            total: 4,
+            completed: 0,
+            cancelled: 4,
+            current: 4,
+            queued: 0,
+            retryable: 4
+        })
         expect(
             uploader
                 .retryItems()
@@ -236,6 +223,78 @@ describe('useUploadFolder', () => {
             'Root/Nested/two.txt',
             'Root/one.txt'
         ])
+
+        await expect(uploader.retryFailed()).resolves.toBe(true)
+        expect(apiUploadNodeTree).toHaveBeenCalledTimes(2)
+        expect(uploader.cancelled()).toBe(false)
+        expect(statusesByPath(uploader)).toEqual({
+            Root: 'completed',
+            'Root/Nested': 'completed',
+            'Root/one.txt': 'completed',
+            'Root/Nested/two.txt': 'completed'
+        })
+    })
+
+    it('maps upload progress to file statuses in manifest order', async () => {
+        let markUploadStarted
+        const uploadStarted = new Promise(resolve => {
+            markUploadStarted = resolve
+        })
+        let resolveUpload
+        let uploadOptions
+        apiUploadNodeTree.mockImplementationOnce((_parentId, _entries, options) => {
+            uploadOptions = options
+            markUploadStarted()
+            return new Promise(resolve => {
+                resolveUpload = resolve
+            })
+        })
+
+        const uploader = useUploadFolder(
+            () => rootId,
+            () => []
+        )
+        const files = [
+            makeFile('one!', 'one.txt', 'Root/one.txt'),
+            makeFile('second', 'two.txt', 'Root/two.txt')
+        ]
+
+        const started = uploader.start(files)
+        await uploadStarted
+
+        uploadOptions.onProgress({ loaded: 5, total: 10 })
+        expect(statusesByPath(uploader)).toEqual({
+            Root: 'uploading',
+            'Root/one.txt': 'completed',
+            'Root/two.txt': 'uploading'
+        })
+        expect(uploader.progress()).toMatchObject({
+            total: 3,
+            completed: 1,
+            active: 2,
+            current: 1
+        })
+
+        uploadOptions.onProgress({ loaded: 12, total: 12 })
+        expect(statusesByPath(uploader)).toEqual({
+            Root: 'uploading',
+            'Root/one.txt': 'completed',
+            'Root/two.txt': 'completed'
+        })
+        expect(uploader.progress()).toMatchObject({
+            total: 3,
+            completed: 2,
+            active: 1,
+            current: 2
+        })
+
+        resolveUpload({ message: 'batch properly done' })
+        await expect(started).resolves.toBe(true)
+        expect(statusesByPath(uploader)).toEqual({
+            Root: 'completed',
+            'Root/one.txt': 'completed',
+            'Root/two.txt': 'completed'
+        })
     })
 })
 

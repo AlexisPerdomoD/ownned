@@ -1,16 +1,10 @@
-// TODO: Check this code since algorithm is not optimal and block the UI on cancelled uploads
-//
 import { createSignal } from 'solid-js'
 
-import { apiCreateDoc, buildCreateDocDTO } from '@/entities/docs/api'
-import { apiCreateFolder, buildCreateFolderDTO } from '@/entities/nodes/api'
+import { apiUploadNodeTree } from '@/entities/nodes/api'
 import { APP_MODE } from '@/shared/config/env'
-import { ClientError, getErrorMessage } from '@/shared/errors'
+import { getErrorMessage } from '@/shared/errors'
 
 import { uniqueFileName } from './naming'
-import { runWithConcurrency } from './runWithConcurrency'
-
-export const FOLDER_UPLOAD_CONCURRENCY = 20
 
 export const TOAST_CODE_FOLDER_UPLOAD = 'TOAST_CODE_FOLDER_UPLOAD'
 
@@ -21,20 +15,25 @@ export const TOAST_CODE_FOLDER_UPLOAD = 'TOAST_CODE_FOLDER_UPLOAD'
  * type: 'folder',
  * path: string,
  * parentPath: string,
+ * relativePath: string,
  * name: string,
  * depth: number,
- * status:string }>,
+ * status: string,
+ * error?: string }>,
  * files: Array<{
  * id: string,
  * type: 'file',
  * path: string,
  * parentPath: string,
- * file: File,
- * status:string}> }} PreparedPlan
+ * relativePath: string,
+ * file: File | null,
+ * uploadName?: string,
+ * uploadRelativePath?: string,
+ * status: string,
+ * error?: string }> }} PreparedPlan
  */
 
 /**
- * @todo improve algoritm here avoid sort if posible
  * Builds a deduplicated, parent-first directory plan from a directory input.
  * The client intentionally does not cap depth, element count, or total bytes.
  * @param {File[]} files
@@ -94,13 +93,84 @@ export function planFolderUpload(files) {
     }
 }
 
+const isAbortError = cause =>
+    cause instanceof Error && cause.name === 'AbortError'
+
+const renameFile = (file, name) =>
+    new File([file], name, { type: file.type })
+
 /**
- * Client-orchestrated recursive directory upload.
+ * Resolves unique upload names and builds the batch entries for a plan.
+ * Folders are implied by each entry's relative path. Existing destination
+ * children only affect files placed directly in the destination folder.
+ * @param {PreparedPlan} plan
+ * @param {Array<{ name?: string }>} [existingChildren]
+ */
+export function prepareBatchUpload(plan, existingChildren = []) {
+    /** @type {Map<string, Set<string>>} */
+    const takenNamesByParent = new Map()
+
+    const namesFor = parentPath => {
+        let names = takenNamesByParent.get(parentPath)
+        if (!names) {
+            names = new Set()
+            takenNamesByParent.set(parentPath, names)
+        }
+        return names
+    }
+
+    for (const child of existingChildren ?? []) {
+        if (child?.name) namesFor('').add(child.name)
+    }
+
+    const folders = [...plan.folders]
+        .sort((a, b) => a.depth - b.depth)
+        .map(folder => {
+            namesFor(folder.parentPath).add(folder.name)
+            namesFor(folder.path)
+            return folder
+        })
+
+    const files = plan.files.map(item => {
+        const names = namesFor(item.parentPath)
+        const uploadName = uniqueFileName(item.file.name, names)
+        names.add(uploadName)
+
+        const uploadFile =
+            uploadName === item.file.name
+                ? item.file
+                : renameFile(item.file, uploadName)
+        const uploadRelativePath = [item.parentPath, uploadName]
+            .filter(Boolean)
+            .join('/')
+
+        return {
+            ...item,
+            file: uploadFile,
+            uploadName,
+            uploadRelativePath
+        }
+    })
+
+    return {
+        folders,
+        files,
+        entries: files.map(item => ({
+            relativePath: item.uploadRelativePath,
+            file: item.file
+        }))
+    }
+}
+
+/**
+ * Directory upload backed by one batch request.
  *
+ * All nodes and documents are created by the server in a single operation;
+ * cancellation aborts the request and leaves every item retryable as one
+ * batch. Progress maps uploaded bytes to each file item in manifest order.
  * @param {() => string} getParentId
  * @param {() => import('@/entities/nodes').Node[] | null} [getExistingChildren]
  * @param {() => void} [onSettled]
- * @param {number} [concurencyLimit]
  */
 export function useUploadFolder(
     getParentId,
@@ -110,19 +180,14 @@ export function useUploadFolder(
     /** @type {ReturnType<typeof createSignal<PreparedPlan>>} */
     const [plan, setPlan] = createSignal({ folders: [], files: [] })
 
-    const [totalCount, setTotalCount] = createSignal(0)
-    const [completedCount, setCompletedCount] = createSignal(0)
-    const [failedCount, setFailedCount] = createSignal(0)
-    const [cancelledCount, setCancelledCount] = createSignal(0)
-    const [activeCount, setActiveCount] = createSignal(0)
+    const [uploading, setUploading] = createSignal(false)
+    const [cancelled, setCancelled] = createSignal(false)
 
     /** @type {ReturnType<typeof createSignal<string | null>>} */
     const [error, setError] = createSignal(null)
-    const [uploading, setUploading] = createSignal(false)
-    const [cancelled, setCancelled] = createSignal(false)
     const [miliseconds, setMiliseconds] = createSignal(0)
 
-    /** @type {ReturnType<typeof createSignal<{status :'idle' | 'planning' |  'creating folders' | 'uploading files' | 'stopped'; miliseconds:number }>>} */
+    /** @type {ReturnType<typeof createSignal<{status: 'idle' | 'planning' | 'uploading files' | 'stopped', miliseconds: number }>>} */
     const [currentStep, setCurrentStep] = createSignal({
         status: 'idle',
         miliseconds: 0
@@ -130,60 +195,80 @@ export function useUploadFolder(
 
     /** @type {AbortController | null} */
     let activeController = null
-
     /** @type {number | null} */
     let startMilisecs = null
+    /** @type {Array<{ relativePath: string, file: File }>} */
+    let batchEntries = []
+    /** @type {Map<string, number>} */
+    let progressEnds = new Map()
 
-    /** @type {Map<string, string>} */
-    let folderIdByPath = new Map()
+    const items = () => [...plan().folders, ...plan().files]
 
-    /** @type {Map<string, Set<string>>} */
-    let takenNamesByParent = new Map()
+    const isRetryiable = item =>
+        item.status === 'failed' ||
+        item.status === 'cancelled' ||
+        item.status === 'queued'
 
-    /** @type {Map<string, Record<string, any>>} */
-    let updatesMap = new Map()
+    const retryItems = () => items().filter(isRetryiable)
+    const failedItems = () => items().filter(item => item.status === 'failed')
 
-    const flushUpdates = () => {
-        if (updatesMap.size === 0) return
-        setPlan(plan => {
-            /** @type PreparedPlan */
-            const currentPlan = { folders: [], files: [] }
+    const progress = () => {
+        const counts = {
+            completed: 0,
+            failed: 0,
+            cancelled: 0,
+            queued: 0,
+            uploading: 0
+        }
+        for (const item of items()) {
+            counts[item.status] = (counts[item.status] ?? 0) + 1
+        }
 
-            for (const n of [...plan.folders, ...plan.files]) {
-                if (n.status === 'completed') {
-                    // NOTE: does not include complete nodes in order to aovid
-                    // using memory innecesary
-                    continue
-                }
-
-                const updates = updatesMap.get(`${n.type}:${n.id}`)
-
-                const targetK = `${n.type}s`
-                if (updates) {
-                    currentPlan[targetK].push({ ...n, ...updates })
-                    continue
-                }
-
-                currentPlan[targetK].push(n)
-            }
-            return currentPlan
-        })
-
-        updatesMap = new Map()
+        const current = counts.completed + counts.failed + counts.cancelled
+        return {
+            total: items().length,
+            completed: counts.completed,
+            failed: counts.failed,
+            cancelled: counts.cancelled,
+            active: counts.uploading,
+            current,
+            queued: counts.queued,
+            retryable: counts.failed + counts.cancelled + counts.queued
+        }
     }
-    /** @param {'folder' | 'file'} type
-     *
-     * @param {string} itemId
-     * @param {Record<string, any>} updates
-     */
-    const updateItem = (type, itemId, updates) => {
-        const key = `${type}:${itemId}`
-        updatesMap.set(key, updates)
+
+    const applyUploadProgress = loaded => {
+        setPlan(prev => {
+            let currentFound = false
+            const files = prev.files.map(item => {
+                const end = progressEnds.get(item.id)
+                if (end === undefined) return item
+
+                if (loaded >= end) {
+                    return { ...item, status: 'completed' }
+                }
+
+                if (!currentFound) {
+                    currentFound = true
+                    return { ...item, status: 'uploading' }
+                }
+
+                return { ...item, status: 'queued' }
+            })
+
+            return { ...prev, files }
+        })
+    }
+
+    const markAll = (status, extra = {}) => {
+        setPlan(prev => ({
+            folders: prev.folders.map(item => ({ ...item, status, ...extra })),
+            files: prev.files.map(item => ({ ...item, status, ...extra }))
+        }))
     }
 
     const cancel = () => {
         if (!uploading()) return
-
         setCancelled(true)
         activeController?.abort()
     }
@@ -193,278 +278,91 @@ export function useUploadFolder(
         setPlan({ folders: [], files: [] })
         setCancelled(false)
         setError(null)
-        folderIdByPath = new Map()
-        takenNamesByParent = new Map()
+        batchEntries = []
+        progressEnds = new Map()
         activeController = null
-        setTotalCount(0)
-        setCompletedCount(0)
-        setFailedCount(0)
-        setCancelledCount(0)
-        setActiveCount(0)
+        startMilisecs = null
         setMiliseconds(0)
         setCurrentStep({ status: 'idle', miliseconds: 0 })
     }
 
-    const isRetryiable = item =>
-        item.status === 'failed' ||
-        item.status === 'cancelled' ||
-        item.status === 'queued'
-
-    const progress = () => {
-        const current = completedCount() + failedCount() + cancelledCount()
-        const total = totalCount()
-        const queued = total - current
-        const retryable = failedCount() + cancelledCount() + queued
-        return {
-            total,
-            completed: completedCount(),
-            failed: failedCount(),
-            cancelled: cancelledCount(),
-            active: activeCount(),
-            current,
-            queued,
-            retryable
-        }
-    }
-
-    const retryItems = () => {
-        const items = []
-        for (const n of [...plan().folders, ...plan().files]) {
-            if (isRetryiable(n)) {
-                items.push(n)
-            }
-        }
-
-        return items
-    }
-
-    const failedItems = () => retryItems().filter(n => n.status === 'failed')
-    /**
-     *  Executes a plan of uploads. this helper assumes validated plan argument as plan.total > 0 , plan.folders.length > 0 and sorted plan.folders by depth.
-     */
-    const execute = async () => {
-        // NOTE: already sorted ASC since plan.folders is guaranteed to be sorted by depth
-
-        const { signal } = activeController ?? { signal: null }
-
-        setCurrentStep({
-            status: 'creating folders',
-            miliseconds: performance.now() - startMilisecs
-        })
-
-        /** @type {Map<number, Array<import('@/entities/nodes').Node>>} */
-        const depthMap = new Map()
-        for (const folder of plan().folders) {
-            if (!depthMap.has(folder.depth)) {
-                depthMap.set(folder.depth, [])
-            }
-
-            depthMap.get(folder.depth).push(folder)
-        }
-
-        const sortedFolders = [...depthMap.entries()].sort(
-            (a, b) => a[0] - b[0]
-        )
-
-        for (const [_, level] of sortedFolders) {
-            await runWithConcurrency(
-                level,
-                FOLDER_UPLOAD_CONCURRENCY,
-                async item => {
-                    if (item.status !== 'queued') return
-
-                    if (signal?.aborted) {
-                        // updateItem('folder', item.id, { status: 'cancelled' })
-                        setCancelledCount(prev => prev + 1)
-                        return
-                    }
-
-                    const parentId = folderIdByPath.get(item.parentPath)
-
-                    if (!parentId || typeof parentId !== 'string') {
-                        updateItem('folder', item.id, {
-                            status: 'failed',
-                            error: 'Parent folder could not be created.'
-                        })
-                        setFailedCount(prev => prev + 1)
-
-                        return
-                    }
-
-                    updateItem('folder', item.id, { status: 'uploading' })
-                    setActiveCount(prev => prev + 1)
-
-                    try {
-                        const [valid, dto] = buildCreateFolderDTO(
-                            parentId,
-                            item.name,
-                            ''
-                        )
-
-                        if (!valid) {
-                            throw new ClientError(
-                                getErrorMessage(dto, 'Invalid folder name.')
-                            )
-                        }
-
-                        const folder = await apiCreateFolder(dto, {
-                            signal
-                        })
-
-                        folderIdByPath.set(item.relativePath, folder.id)
-
-                        let takenNames = takenNamesByParent.get(parentId)
-                        if (!takenNames) {
-                            takenNames = new Set()
-                            takenNamesByParent.set(parentId, takenNames)
-                        }
-                        takenNames.add(item.name)
-                        updateItem('folder', item.id, { status: 'completed' })
-                        setCompletedCount(prev => prev + 1)
-                    } catch (e) {
-                        if (e instanceof Error && e.name === 'AbortError') {
-                            updateItem('folder', item.id, {
-                                status: 'cancelled'
-                            })
-                            setCancelledCount(prev => prev + 1)
-                            return
-                        }
-
-                        updateItem('folder', item.id, {
-                            status: 'failed',
-                            error: getErrorMessage(
-                                e,
-                                'Could not create folder.'
-                            )
-                        })
-
-                        setFailedCount(prev => prev + 1)
-
-                        throw e
-                    } finally {
-                        setActiveCount(prev => prev - 1)
-                    }
-                },
-                // NOTE: signal is not passed to the worker since it is
-                // required to update elements status to cancelled so it is
-                // required to process the whole plan even with aborted signal.
-                null
-            )
-        }
-
-        if (signal?.aborted) {
-            setCancelledCount(prev => prev + plan().files.length)
-            return
-        }
-
+    const execute = async parentId => {
         setCurrentStep({
             status: 'uploading files',
-
             miliseconds: performance.now() - startMilisecs
         })
+        setPlan(prev => ({
+            folders: prev.folders.map(item => ({
+                ...item,
+                status: 'uploading'
+            })),
+            files: prev.files.map((item, index) => ({
+                ...item,
+                status: index === 0 ? 'uploading' : 'queued'
+            }))
+        }))
 
-        await runWithConcurrency(
-            plan().files,
-            FOLDER_UPLOAD_CONCURRENCY,
-            async item => {
-                if (item.status !== 'queued') return
-
-                if (signal?.aborted) {
-                    // updateItem('file', item.id, { status: 'cancelled' })
-                    setCancelledCount(prev => prev + 1)
-                    return
+        try {
+            await apiUploadNodeTree(parentId, batchEntries, {
+                signal: activeController?.signal,
+                onProgress: event => {
+                    if (!uploading()) return
+                    applyUploadProgress(Number(event?.loaded ?? 0))
                 }
+            })
 
-                const parentId = folderIdByPath.get(item.parentPath)
-                if (!parentId || typeof parentId !== 'string') {
-                    updateItem('file', item.id, {
-                        status: 'failed',
-                        error: 'Parent folder could not be created.'
-                    })
-                    setFailedCount(prev => prev + 1)
-                    return
-                }
+            batchEntries = []
+            setPlan(prev => ({
+                folders: prev.folders.map(item => ({
+                    ...item,
+                    status: 'completed'
+                })),
+                files: prev.files.map(item => ({
+                    ...item,
+                    status: 'completed',
+                    file: null
+                }))
+            }))
+            return true
+        } catch (cause) {
+            if (isAbortError(cause)) {
+                setCancelled(true)
+                markAll('cancelled')
+                return false
+            }
 
-                let takenNames = takenNamesByParent.get(parentId)
-                if (!takenNames) {
-                    takenNames = new Set()
-                    takenNamesByParent.set(parentId, takenNames)
-                }
-
-                const reservedName = uniqueFileName(item.file.name, takenNames)
-                let hasReservedName = false
-                if (reservedName !== item.file.name) {
-                    hasReservedName = true
-                    item.file = new File([item.file], reservedName, {
-                        type: item.file.type
-                    })
-
-                    takenNames.add(reservedName)
-                }
-                updateItem('file', item.id, {
-                    status: 'uploading',
-                    uploadName: reservedName
-                })
-                setActiveCount(prev => prev + 1)
-
-                try {
-                    const [isValid, dto] = buildCreateDocDTO(parentId, '')
-                    if (!isValid) {
-                        updateItem('file', item.id, {
-                            status: 'failed',
-                            error:
-                                dto.general ||
-                                'Invalid argument of body for document creation.'
-                        })
-
-                        return
-                    }
-
-                    const doc = await apiCreateDoc(item.file, dto, signal)
-                    updateItem('file', item.id, {
-                        status: 'completed',
-                        uploadName: doc.title
-                    })
-                    setCompletedCount(prev => prev + 1)
-                } catch (e) {
-                    if (hasReservedName) {
-                        takenNames.delete(reservedName)
-                    }
-
-                    if (e instanceof Error && e.name === 'AbortError') {
-                        updateItem('file', item.id, { status: 'cancelled' })
-                        setCancelledCount(prev => prev + 1)
-                        return
-                    }
-
-                    updateItem('file', item.id, {
-                        status: 'failed',
-                        error: getErrorMessage(e, 'Could not create document.')
-                    })
-                    setFailedCount(prev => prev + 1)
-
-                    if (APP_MODE === 'local') {
-                        globalThis.console.error(e)
-                    }
-                } finally {
-                    setActiveCount(prev => prev - 1)
-                }
-            },
-            // NOTE: signal is not passed to the worker since it is
-            // required to update elements status to cancelled so it is
-            // required to process the whole plan even with aborted signal.
-            null
-        )
-
-        flushUpdates()
+            const message = getErrorMessage(cause, 'Folder upload failed.')
+            if (APP_MODE === 'local') {
+                globalThis.console.error(cause)
+            }
+            setError(message)
+            markAll('failed', { error: message })
+            return false
+        }
     }
 
-    /** @param {File[]} files , @param {() => import('@/entities/nodes').Node[]} [existingChildren] */
+    const run = async parentId => {
+        try {
+            return await execute(parentId)
+        } finally {
+            const end =
+                startMilisecs === null
+                    ? 0
+                    : performance.now() - startMilisecs
+            setUploading(false)
+            activeController = null
+            startMilisecs = null
+            setMiliseconds(end)
+            setCurrentStep({ status: 'stopped', miliseconds: end })
+            onSettled?.()
+        }
+    }
+
+    /** @param {File[]} files */
     const start = async files => {
         if (uploading()) return false
 
         const parentId = getParentId()
-
         if (!parentId) {
             setError('No destination folder selected.')
             return false
@@ -475,118 +373,67 @@ export function useUploadFolder(
         setCancelled(false)
         setError(null)
         setMiliseconds(0)
-
         setCurrentStep({ status: 'planning', miliseconds: 0 })
-        const p = planFolderUpload(files)
-        const currentCount = p.folders.length + p.files.length
 
-        if (currentCount === 0) {
+        const planned = planFolderUpload(files)
+        if (planned.folders.length + planned.files.length === 0) {
             setError('The selected directory contains no uploadable files.')
+            setUploading(false)
+            setCurrentStep({ status: 'idle', miliseconds: 0 })
+            startMilisecs = null
             return false
         }
 
-        setPlan(p)
-        setTotalCount(currentCount)
-        setCompletedCount(0)
-        setFailedCount(0)
-        setCancelledCount(0)
-        setActiveCount(0)
+        const prepared = prepareBatchUpload(
+            planned,
+            getExistingChildren() ?? []
+        )
+        batchEntries = prepared.entries
+        progressEnds = new Map()
+        let cumulative = 0
+        for (const item of prepared.files) {
+            cumulative += item.file?.size ?? 0
+            progressEnds.set(item.id, cumulative)
+        }
 
-        folderIdByPath = new Map([['', parentId]])
-        takenNamesByParent = new Map([
-            [
-                parentId,
-                new Set(getExistingChildren()?.map(child => child.name) ?? [])
-            ]
-        ])
+        setPlan({ folders: prepared.folders, files: prepared.files })
         activeController = new AbortController()
-
-        return execute()
-            .then(() => true)
-            .catch(cause => {
-                if (APP_MODE === 'local') {
-                    globalThis.console.error(cause)
-                }
-
-                setError(getErrorMessage(cause, 'Folder upload failed.'))
-                return false
-            })
-            .finally(() => {
-                const end = performance.now() - performance.now()
-                setUploading(false)
-                activeController = null
-                startMilisecs = null
-                setMiliseconds(end)
-                setCurrentStep({
-                    status: 'stopped',
-                    miliseconds: end
-                })
-
-                onSettled?.()
-            })
+        return run(parentId)
     }
 
     const retryFailed = () => {
         if (uploading() || !retryItems().length) return false
 
+        const parentId = getParentId()
+        if (!parentId) {
+            setError('No destination folder selected.')
+            return false
+        }
+
         startMilisecs = performance.now()
         setUploading(true)
-        setCurrentStep({ status: 'idle', miliseconds: 0 })
         setCancelled(false)
         setError(null)
-        // setTotalCount(plan().folders.length + plan().files.length)
-        // setCompletedCount(0)
-        // setFailedCount(0)
-        // setCancelledCount(0)
         setMiliseconds(0)
-
-        let cancelledCount = 0
+        setCurrentStep({ status: 'idle', miliseconds: 0 })
         setPlan(prev => ({
-            ...prev,
-            files: prev.files.map(item => {
-                if (isRetryiable(item)) {
-                    cancelledCount += 1
-                }
-
-                if (item.status === 'cancelled' || item.status === 'failed') {
-                    return { ...item, status: 'queued', error: null }
-                }
-
-                return item
-            })
+            folders: prev.folders.map(item => ({
+                ...item,
+                status: 'queued',
+                error: undefined
+            })),
+            files: prev.files.map(item => ({
+                ...item,
+                status: 'queued',
+                error: undefined
+            }))
         }))
-        setCancelledCount(prev => prev - cancelledCount)
-        setActiveCount(0)
-
         activeController = new AbortController()
-        return execute()
-            .then(() => true)
-            .catch(cause => {
-                if (APP_MODE === 'local') {
-                    globalThis.console.error(cause)
-                }
-
-                setError(getErrorMessage(cause, 'Folder upload failed.'))
-                return false
-            })
-            .finally(() => {
-                const end = performance.now() - startMilisecs
-                setUploading(false)
-                activeController = null
-                startMilisecs = null
-                setMiliseconds(end)
-                setCurrentStep({
-                    status: 'stopped',
-                    miliseconds: end
-                })
-
-                onSettled?.()
-            })
+        return run(parentId)
     }
 
     return {
-        items: () => [...plan().folders, ...plan().files],
-        totalCount,
+        items,
         uploading,
         cancelled,
         error,
